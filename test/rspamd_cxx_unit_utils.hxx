@@ -1,0 +1,469 @@
+/*
+ * Copyright 2024 Vsevolod Stakhov
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+/* Detached unit tests for the utils */
+
+#ifndef RSPAMD_RSPAMD_CXX_UNIT_UTILS_HXX
+#define RSPAMD_RSPAMD_CXX_UNIT_UTILS_HXX
+
+#define DOCTEST_CONFIG_IMPLEMENTATION_IN_DLL
+#include "doctest/doctest.h"
+
+#include "libmime/mime_headers.h"
+#include "contrib/libottery/ottery.h"
+#include "libcryptobox/cryptobox.h"
+#include "libserver/http/http_message.h"
+#include "libutil/str_util.h"
+
+#include <vector>
+#include <utility>
+#include <string>
+#include <csignal>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+extern "C" long rspamd_http_parse_keepalive_timeout(const rspamd_ftok_t *tok);
+
+TEST_SUITE("rspamd_utils")
+{
+
+	TEST_CASE("rspamd_strip_smtp_comments_inplace")
+	{
+		std::vector<std::pair<std::string, std::string>> cases{
+			{"abc", "abc"},
+			{"abc(foo)", "abc"},
+			/* Unbalanced comments are no comments */
+			{"abc(foo()", "abc(foo()"},
+			{"a((b)", "a((b)"},
+			{"(a)b(c", "(a)b(c"},
+			{"a(b\\)", "a(b\\)"},
+			{"a(b(c)d)e", "ae"},
+			{"(())x", "x"},
+			{"a)b", "a)b"},
+			{"a\\(b", "a(b"},
+			{"abc(foo))", "abc)"},
+			{"abc(foo(bar))", "abc"},
+			{"(bar)abc(foo)", "abc"},
+			{"ab(ololo)c(foo)", "abc"},
+			{"ab(olo\\)lo)c(foo)", "abc"},
+			{"ab(trol\\\1lo)c(foo)", "abc"},
+			{"\\ab(trol\\\1lo)c(foo)", "abc"},
+			{"", ""},
+			{"<test_id@example.net> (added by postmaster@example.net)", "<test_id@example.net> "}};
+
+		for (const auto &c: cases) {
+			SUBCASE(("strip comments in " + c.first).c_str())
+			{
+				auto *cpy = new char[c.first.size()];
+				memcpy(cpy, c.first.data(), c.first.size());
+				auto nlen = rspamd_strip_smtp_comments_inplace(cpy, c.first.size());
+				CHECK(std::string{cpy, nlen} == c.second);
+				delete[] cpy;
+			}
+		}
+	}
+
+	TEST_CASE("rspamd_http_parse_keepalive_timeout")
+	{
+		std::vector<std::pair<std::string, long>> cases{
+			{"timeout=5, max=1000", 5},
+			{"max=1000, timeout=5", 5},
+			{"max=1000, timeout=", -1},
+			{"max=1000, timeout=0", 0},
+			{"max=1000, timeout=-5", -1},
+			{"timeout=5", 5},
+			{"    timeout=5;    ", 5},
+			{"timeout  =   5", 5},
+		};
+
+		for (const auto &c: cases) {
+			SUBCASE(("parse http keepalive header " + c.first).c_str())
+			{
+				rspamd_ftok_t t;
+				t.begin = c.first.data();
+				t.len = c.first.size();
+				auto res = rspamd_http_parse_keepalive_timeout(&t);
+				CHECK(res == c.second);
+			}
+		}
+	}
+
+	TEST_CASE("rspamd_fstring_gzip tests")
+	{
+		rspamd_fstring_t *fstr;
+
+		// Test empty data compression
+		// Note: gzip has 10-byte header + 8-byte trailer = 18 bytes minimum
+		// Different zlib implementations (zlib vs zlib-ng) may produce slightly different sizes
+		SUBCASE("Empty data")
+		{
+			fstr = rspamd_fstring_new_init("", 0);
+			gboolean result = rspamd_fstring_gzip(&fstr);
+			CHECK(result == TRUE);
+			CHECK(fstr->len >= 18);// gzip minimum overhead
+			CHECK(fstr->len <= 24);// reasonable upper bound for empty data
+			result = rspamd_fstring_gunzip(&fstr);
+			CHECK(result == TRUE);
+			CHECK(fstr->len == 0);
+			rspamd_fstring_free(fstr);
+		}
+
+		SUBCASE("Non empty data")
+		{
+			fstr = RSPAMD_FSTRING_LIT("helohelo");
+			gboolean result = rspamd_fstring_gzip(&fstr);
+			CHECK(result == TRUE);
+			// Compressed size varies by zlib implementation (zlib: 26, zlib-ng: 28)
+			CHECK(fstr->len >= 24);
+			CHECK(fstr->len <= 32);
+			result = rspamd_fstring_gunzip(&fstr);
+			CHECK(result == TRUE);
+			CHECK(memcmp(fstr->str, "helohelo", fstr->len) == 0);
+			CHECK(fstr->len == sizeof("helohelo") - 1);
+			rspamd_fstring_free(fstr);
+		}
+
+		SUBCASE("Some real compression")
+		{
+			fstr = rspamd_fstring_sized_new(sizeof("helohelo") * 1024);
+			for (int i = 0; i < 1024; i++) {
+				fstr = rspamd_fstring_append(fstr, "helohelo", sizeof("helohelo") - 1);
+			}
+			gboolean result = rspamd_fstring_gzip(&fstr);
+			CHECK(result == TRUE);
+			// Highly compressible data, compressed size varies by implementation
+			CHECK(fstr->len >= 40);
+			CHECK(fstr->len <= 60);
+			result = rspamd_fstring_gunzip(&fstr);
+			CHECK(result == TRUE);
+			CHECK(memcmp(fstr->str, "helohelo", sizeof("helohelo") - 1) == 0);
+			CHECK(fstr->len == (sizeof("helohelo") - 1) * 1024);
+			rspamd_fstring_free(fstr);
+		}
+
+		SUBCASE("Random data compression")
+		{
+			rspamd_cryptobox_fast_hash_state_t hst;
+			rspamd_cryptobox_fast_hash_init(&hst, 0);
+			fstr = rspamd_fstring_sized_new(30 * 1024 * 1024);
+			for (int i = 0; i < 30 * 1024; i++) {
+				char tmp[1024];
+				ottery_rand_bytes(tmp, sizeof(tmp));
+				fstr = rspamd_fstring_append(fstr, tmp, sizeof(tmp));
+				rspamd_cryptobox_fast_hash_update(&hst, tmp, sizeof(tmp));
+			}
+			auto crc = rspamd_cryptobox_fast_hash(fstr->str, fstr->len, 0);
+			CHECK(crc == rspamd_cryptobox_fast_hash_final(&hst));
+			gboolean result = rspamd_fstring_gzip(&fstr);
+			CHECK(result == TRUE);
+			// Assuming there are no miracles
+			CHECK(fstr->len >= 30 * 1024 * 1024);
+			result = rspamd_fstring_gunzip(&fstr);
+			CHECK(result == TRUE);
+			CHECK(fstr->len == 30 * 1024 * 1024);
+			auto final_crc = rspamd_cryptobox_fast_hash(fstr->str, fstr->len, 0);
+			CHECK(crc == final_crc);
+			rspamd_fstring_free(fstr);
+		}
+	}
+
+	TEST_CASE("rspamd_message_header_unfold_inplace")
+	{
+		std::vector<std::pair<std::string, std::string>> cases{
+			{"abc", "abc"},
+			{"abc\r\n def", "abc def"},
+			{"abc\r\n\tdef", "abc def"},
+			{"abc\r\n\tdef\r\n\tghi", "abc def ghi"},
+			{"abc\r\n\tdef\r\n\tghi\r\n", "abc def ghi"},
+			{"abc\r\n\tdef\r\n\tghi\r\n\t", "abc def ghi"},
+			{"abc\r\n\tdef\r\n\tghi\r\n\tjkl", "abc def ghi jkl"},
+			{"abc\r\n\tdef\r\n\tghi\r\n\tjkl\r\n", "abc def ghi jkl"},
+			{"abc\r\n\tdef\r\n\tghi\r\n\tjkl\r\n\t", "abc def ghi jkl"},
+			{"abc\r\n\tdef\r\n\tghi\r\n\tjkl\r\n\tmno", "abc def ghi jkl mno"},
+			{"abc\r\n\tdef\r\n\tghi\r\n\tjkl\r\n\tmno\r\n", "abc def ghi jkl mno"},
+			{"abc\r\n\tdef\r\n\tghi\r\n\tjkl\r\n\tmno\r\n\t", "abc def ghi jkl mno"},
+			{"abc\r\n\tdef\r\n\tghi\r\n\tjkl\r\n\tmno\r\n\tpqr", "abc def ghi jkl mno pqr"},
+			{"abc\r\n\tdef\r\n\tghi\r\n\tjkl\r\n\tmno\r\n\tpqr\r\n", "abc def ghi jkl mno pqr"},
+			{"abc\r\n\tdef\r\n\tghi\r\n\tjkl\r\n\tmno\r\n\tpqr\r\n\t", "abc def ghi jkl mno pqr"},
+			{"abc\r\n\tdef\r\n\tghi\r\n\tjkl\r\n\tmno\r\n\tpqr\r\n\tstu", "abc def ghi jkl mno pqr stu"},
+			// Newline at the end
+			{
+				"abc\r\n\tdef\r\n\tghi\r\n\tjkl\r\n\tmno\r\n\tpqr\r\n\tstu\r\n", "abc def ghi jkl mno pqr stu"},
+			// Spaces at the end
+			{
+				"abc\r\n\tdef\r\n\tghi\r\n\tjkl\r\n\tmno\r\n\tpqr\r\n\tstu\r\n\t", "abc def ghi jkl mno pqr stu"},
+			// Multiple spaces at the end
+			{
+				"abc\r\n\tdef\r\n\tghi\r\n\tjkl\r\n\tmno\r\n\tpqr\r\n\tstu\r\n\t   ", "abc def ghi jkl mno pqr stu"},
+			// Multiple spaces in middle
+			{
+				"abc\r\n\tdef\r\n\tghi\r\n\tjkl\r\n\tmno\r\n\tpqr\r\n\tstu   \r\n\t   a", "abc def ghi jkl mno pqr stu    a"},
+		};
+
+		for (const auto &c: cases) {
+			SUBCASE(("unfold header " + c.second).c_str())
+			{
+				auto *cpy = new char[c.first.size()];
+				memcpy(cpy, c.first.data(), c.first.size());
+				auto nlen = rspamd_message_header_unfold_inplace(cpy, c.first.size());
+				CHECK(std::string{cpy, nlen} == c.second);
+				delete[] cpy;
+			}
+		}
+	}
+
+	TEST_CASE("rspamd_http_message_from_url")
+	{
+		std::vector<std::pair<std::string, std::string>> cases{
+			{"http://example.com", "/"},
+			{"http://example.com/", "/"},
+			{"http://example.com/lol", "/lol"},
+			{"http://example.com/lol#keke", "/lol"},
+			{"http://example.com/lol?omg=huh&oh", "/lol?omg=huh&oh"},
+			{"http://example.com/lol?omg=huh&oh#", "/lol?omg=huh&oh"},
+			{"http://example.com/lol?omg=huh&oh#keke", "/lol?omg=huh&oh"},
+			{"http://example.com/lol?", "/lol"},
+			{"http://example.com/lol?#", "/lol"},
+		};
+
+		for (const auto &c: cases) {
+			SUBCASE(("rspamd_http_message_from_url: " + c.first).c_str())
+			{
+				auto *msg = rspamd_http_message_from_url(c.first.c_str());
+				std::size_t nlen;
+				auto *path = rspamd_http_message_get_url(msg, &nlen);
+				CHECK(std::string{path, nlen} == c.second);
+				rspamd_http_message_unref(msg);
+			}
+		}
+	}
+
+	TEST_CASE("rspamd_write_all")
+	{
+		const std::string data = "0123456789abcdef";
+		std::string path = std::string{g_get_tmp_dir()} + "/rspamd-write-all-XXXXXX";
+		int fd = g_mkstemp(path.data());
+		struct stat st;
+
+		REQUIRE(fd != -1);
+
+		SUBCASE("whole buffer is written")
+		{
+			CHECK(rspamd_write_all(fd, data.data(), data.size()));
+			REQUIRE(fstat(fd, &st) == 0);
+			CHECK(st.st_size == (off_t) data.size());
+		}
+
+		SUBCASE("empty buffer")
+		{
+			CHECK(rspamd_write_all(fd, data.data(), 0));
+		}
+
+		SUBCASE("bad fd")
+		{
+			errno = 0;
+			CHECK_FALSE(rspamd_write_all(-1, data.data(), data.size()));
+			CHECK(errno == EBADF);
+		}
+
+#if defined(RLIMIT_FSIZE) && defined(SIGXFSZ)
+		SUBCASE("short write is not reported as success")
+		{
+			struct rlimit old_limit, limit;
+			struct sigaction old_action, action;
+
+			REQUIRE(getrlimit(RLIMIT_FSIZE, &old_limit) == 0);
+			limit = old_limit;
+			limit.rlim_cur = 4;
+			memset(&action, 0, sizeof(action));
+			action.sa_handler = SIG_IGN;
+			sigemptyset(&action.sa_mask);
+			REQUIRE(sigaction(SIGXFSZ, &action, &old_action) == 0);
+			REQUIRE(setrlimit(RLIMIT_FSIZE, &limit) == 0);
+			/*
+			 * Linux writes up to the limit and fails the next write with EFBIG;
+			 * the BSDs refuse a write that crosses the limit as a whole
+			 */
+			auto ret = rspamd_write_all(fd, data.data(), data.size());
+			auto saved_errno = errno;
+			/* Restore before any doctest output, it may go to a regular file */
+			setrlimit(RLIMIT_FSIZE, &old_limit);
+			sigaction(SIGXFSZ, &old_action, nullptr);
+
+			CHECK_FALSE(ret);
+			CHECK(saved_errno == EFBIG);
+			REQUIRE(fstat(fd, &st) == 0);
+			CHECK(st.st_size <= 4);
+		}
+#endif
+
+		close(fd);
+		unlink(path.c_str());
+	}
+
+	TEST_CASE("rspamd_strto* reject an empty string, also as (NULL, 0)")
+	{
+		glong l = 42;
+		gulong ul = 42;
+		uint64_t u64 = 42;
+
+		/* An empty std::string_view is (nullptr, 0): no arithmetic on it (UBSan) */
+		CHECK_FALSE(rspamd_strtol(nullptr, 0, &l));
+		CHECK_FALSE(rspamd_strtoul(nullptr, 0, &ul));
+		CHECK_FALSE(rspamd_strtou64(nullptr, 0, &u64));
+		CHECK_FALSE(rspamd_xstrtoul(nullptr, 0, &ul));
+		/* An empty string is not zero */
+		CHECK_FALSE(rspamd_strtol("", 0, &l));
+		CHECK_FALSE(rspamd_strtoul("", 0, &ul));
+		CHECK_FALSE(rspamd_strtou64("", 0, &u64));
+		CHECK_FALSE(rspamd_xstrtoul("", 0, &ul));
+		CHECK(l == 42);
+		CHECK(ul == 42);
+		CHECK(u64 == 42);
+
+		CHECK(rspamd_strtol("-12", 3, &l));
+		CHECK(l == -12);
+		CHECK(rspamd_strtoul("12", 2, &ul));
+		CHECK(ul == 12);
+		CHECK(rspamd_strtou64("12", 2, &u64));
+		CHECK(u64 == 12);
+		CHECK(rspamd_xstrtoul("1f", 2, &ul));
+		CHECK(ul == 0x1f);
+	}
+
+	TEST_CASE("rspamd_xstrtoul detects an overflow")
+	{
+		/* All the hex digits a gulong holds, then one more */
+		std::string max(sizeof(gulong) * 2, 'f');
+		std::string over = "1" + std::string(sizeof(gulong) * 2, '0');
+		gulong ul = 42;
+
+		CHECK(rspamd_xstrtoul(max.data(), max.size(), &ul));
+		CHECK(ul == G_MAXULONG);
+		CHECK_FALSE(rspamd_xstrtoul(over.data(), over.size(), &ul));
+	}
+
+	TEST_CASE("rspamd_tm_to_time")
+	{
+		/* Compared as int64_t, so dates outside 32-bit time_t work everywhere */
+		auto to_time = [](int year, int mon, int mday, glong tz) -> int64_t {
+			struct tm tm;
+
+			memset(&tm, 0, sizeof(tm));
+			tm.tm_year = year - 1900;
+			tm.tm_mon = mon - 1;
+			tm.tm_mday = mday;
+
+			return (int64_t) rspamd_tm_to_time(&tm, tz);
+		};
+
+		/* Expected values are Python's calendar.timegm */
+		CHECK(to_time(1970, 1, 1, 0) == 0);
+		CHECK(to_time(1970, 1, 1, 130) == -5400);
+		/* Years 1902-2038: leap days before 1968 round down */
+		CHECK(to_time(1967, 1, 1, 0) == -94694400);
+		CHECK(to_time(1964, 2, 29, 0) == -184291200);
+		CHECK(to_time(1964, 3, 1, 0) == -184204800);
+		CHECK(to_time(1902, 1, 1, 0) == -2145916800);
+		CHECK(to_time(2000, 2, 29, 0) == 951782400);
+		/* Other years: centuries are leap years only when divisible by 400 */
+		CHECK(to_time(1900, 1, 1, 0) == -2208988800LL);
+		CHECK(to_time(2100, 1, 1, 0) == 4102444800LL);
+		CHECK(to_time(2100, 3, 1, 0) == 4107542400LL);
+		CHECK(to_time(2400, 2, 29, 0) == 13574563200LL);
+	}
+
+	TEST_CASE("rspamd_gmtime")
+	{
+		struct tm tm;
+
+		/* Times before 2000-03-01 have negative days */
+		rspamd_gmtime(0, &tm);
+		CHECK(tm.tm_year == 70);
+		CHECK(tm.tm_mon == 0);
+		CHECK(tm.tm_mday == 1);
+		CHECK(tm.tm_hour == 0);
+		CHECK(tm.tm_wday == 4);
+		CHECK(tm.tm_yday == 0);
+
+		rspamd_gmtime(-1, &tm);
+		CHECK(tm.tm_year == 69);
+		CHECK(tm.tm_mon == 11);
+		CHECK(tm.tm_mday == 31);
+		CHECK(tm.tm_hour == 23);
+		CHECK(tm.tm_min == 59);
+		CHECK(tm.tm_sec == 59);
+		CHECK(tm.tm_wday == 3);
+		CHECK(tm.tm_yday == 364);
+
+		rspamd_gmtime(951868799, &tm);
+		CHECK(tm.tm_year == 100);
+		CHECK(tm.tm_mon == 1);
+		CHECK(tm.tm_mday == 29);
+		CHECK(tm.tm_wday == 2);
+		CHECK(tm.tm_yday == 59);
+
+		/* Out of range times are clamped to the years an int can hold */
+		rspamd_gmtime(INT64_MAX, &tm);
+		CHECK(tm.tm_year == INT_MAX - 1900);
+		CHECK(tm.tm_mon == 11);
+		CHECK(tm.tm_mday == 31);
+		CHECK(tm.tm_hour == 23);
+		CHECK(tm.tm_sec == 59);
+
+		rspamd_gmtime(INT64_MIN, &tm);
+		CHECK(tm.tm_year == INT_MIN);
+		CHECK(tm.tm_mon == 0);
+		CHECK(tm.tm_mday == 1);
+		CHECK(tm.tm_hour == 0);
+		CHECK(tm.tm_sec == 0);
+
+		/* 1900-2100 in steps of a week and an hour or so */
+		int mismatches = 0;
+		int64_t first_bad = 0;
+
+		for (int64_t ts = -2208988800LL; ts < 4102444800LL; ts += 7 * 86400 + 3601) {
+			struct tm ours;
+
+			rspamd_gmtime(ts, &ours);
+			/* Days since the epoch, rounded down; 1970-01-01 was a Thursday */
+			int64_t days = ts / 86400 - (ts % 86400 < 0);
+			int wday = (int) (((days + 4) % 7 + 7) % 7);
+			auto bad = (int64_t) rspamd_tm_to_time(&ours, 0) != ts || ours.tm_wday != wday;
+
+			if constexpr (sizeof(time_t) >= 8) {
+				struct tm libc;
+				time_t tt = ts;
+
+				gmtime_r(&tt, &libc);
+				bad = bad || ours.tm_year != libc.tm_year || ours.tm_mon != libc.tm_mon ||
+					  ours.tm_mday != libc.tm_mday || ours.tm_hour != libc.tm_hour ||
+					  ours.tm_min != libc.tm_min || ours.tm_sec != libc.tm_sec ||
+					  ours.tm_wday != libc.tm_wday || ours.tm_yday != libc.tm_yday;
+			}
+
+			if (bad && mismatches++ == 0) {
+				first_bad = ts;
+			}
+		}
+
+		INFO("first mismatch at " << first_bad);
+		CHECK(mismatches == 0);
+	}
+}
+
+#endif
